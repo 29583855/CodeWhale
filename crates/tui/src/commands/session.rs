@@ -370,8 +370,42 @@ mod tests {
     use super::*;
     use crate::config::{Config, DEFAULT_TEXT_MODEL};
     use crate::tui::app::{App, ReasoningEffort, TuiOptions, TurnCacheRecord};
+    use std::ffi::OsString;
+    use std::path::Path;
     use std::time::Instant;
     use tempfile::TempDir;
+
+    struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set_path(key: &'static str, value: &Path) -> Self {
+            let previous = std::env::var_os(key);
+            // SAFETY: callers hold the process-wide test env mutex.
+            unsafe { std::env::set_var(key, value) };
+            Self { key, previous }
+        }
+
+        fn previous(&self) -> Option<OsString> {
+            self.previous.clone()
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            // SAFETY: callers hold the process-wide test env mutex until after
+            // this guard is dropped.
+            unsafe {
+                if let Some(value) = self.previous.clone() {
+                    std::env::set_var(self.key, value);
+                } else {
+                    std::env::remove_var(self.key);
+                }
+            }
+        }
+    }
 
     fn create_test_app_with_tmpdir(tmpdir: &TempDir) -> App {
         let options = TuiOptions {
@@ -492,14 +526,15 @@ mod tests {
     #[test]
     fn test_save_with_default_path_uses_managed_sessions_dir() {
         let tmpdir = TempDir::new().unwrap();
+        let _lock = crate::test_support::lock_test_env();
         // Set CODEWHALE_HOME so the managed sessions directory lands inside the
         // temp dir rather than the real user home. Pre-create the directory so
         // resolve_state_dir picks it up instead of falling back to legacy.
         let home = tmpdir.path().join("home");
         let sessions_dir = home.join("sessions");
         std::fs::create_dir_all(&sessions_dir).unwrap();
-        // SAFETY: test-only, single-threaded via cargo test
-        unsafe { std::env::set_var("CODEWHALE_HOME", home.to_str().unwrap()) };
+        let codewhale_home = EnvVarGuard::set_path("CODEWHALE_HOME", &home);
+        let previous_codewhale_home = codewhale_home.previous();
         let mut app = create_test_app_with_tmpdir(&tmpdir);
         let result = save(&mut app, None);
         assert!(result.message.is_some());
@@ -515,11 +550,13 @@ mod tests {
         } else {
             Vec::new()
         };
+        drop(codewhale_home);
         // Session should be saved to the managed dir, not the workspace root.
         assert!(
             !entries.is_empty(),
             "expected session file in {sessions_dir:?}, got none; msg: {msg}"
         );
+        assert_eq!(std::env::var_os("CODEWHALE_HOME"), previous_codewhale_home);
     }
 
     #[test]

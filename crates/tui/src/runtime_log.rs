@@ -1,7 +1,7 @@
 //! TUI runtime logging. Initializes a `tracing-subscriber` that writes to a
 //! per-process file under `~/.deepseek/logs/tui-YYYY-MM-DD-PID.log`, and (on
-//! Unix) redirects the process's `stderr` fd to that same file for the lifetime
-//! of the alt-screen TUI.
+//! Unix and Windows) redirects the process's `stderr` handle/fd to that same
+//! file for the lifetime of the alt-screen TUI.
 //!
 //! Why this exists:
 //!
@@ -26,12 +26,12 @@
 //!      `tracing::error!` calls go somewhere observable instead of
 //!      disappearing into the void (the TUI previously had no global
 //!      subscriber, so contributors reached for `eprintln!`).
-//!   2. On Unix the process's stderr fd is redirected (via `dup2`) to the
-//!      same log file for the lifetime of `TuiLogGuard`. Any raw stderr
+//!   2. On Unix and Windows the process's stderr handle/fd is redirected to
+//!      the same log file for the lifetime of `TuiLogGuard`. Any raw stderr
 //!      write — ours, a dependency's, a panic message — lands in the log
 //!      file instead of the alt-screen. The guard restores the original
-//!      stderr fd on drop so post-TUI shutdown messages still reach the
-//!      user's terminal.
+//!      stderr handle/fd on drop so post-TUI shutdown messages still reach
+//!      the user's terminal.
 //!   3. Crate-level `#![deny(clippy::print_stderr, clippy::print_stdout)]`
 //!      on the TUI runtime modules forbids new `eprintln!` / `println!`
 //!      calls at compile time. CLI-output paths (`main.rs` eval, init,
@@ -50,12 +50,14 @@ const DEFAULT_LOG_RETENTION_DAYS: u64 = 7;
 const LOG_RETENTION_ENV: &str = "DEEPSEEK_LOG_RETENTION_DAYS";
 const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
 
-/// Owns the active tracing subscriber and (on Unix) a saved copy of the
-/// original `stderr` fd so it can be restored on drop. Dropped when the TUI
-/// exits the alt-screen.
+/// Owns the active tracing subscriber and (on Unix/Windows) a saved copy of
+/// the original `stderr` handle/fd so it can be restored on drop. Dropped when
+/// the TUI exits the alt-screen.
 pub struct TuiLogGuard {
     #[cfg(unix)]
     saved_stderr_fd: Option<libc::c_int>,
+    #[cfg(windows)]
+    saved_stderr_handle: Option<windows::Win32::Foundation::HANDLE>,
     _file: File,
     // Exposed via `log_path()` for diagnostics (e.g. `/doctor`,
     // `--print-log-path`). Currently no caller — keep the accessor
@@ -90,7 +92,21 @@ impl Drop for TuiLogGuard {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+impl Drop for TuiLogGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.saved_stderr_handle.take() {
+            unsafe {
+                let _ = windows::Win32::System::Console::SetStdHandle(
+                    windows::Win32::System::Console::STD_ERROR_HANDLE,
+                    handle,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 impl Drop for TuiLogGuard {
     fn drop(&mut self) {}
 }
@@ -147,10 +163,14 @@ pub fn init() -> Result<TuiLogGuard> {
 
     #[cfg(unix)]
     let saved_stderr_fd = redirect_stderr_to(&file).ok();
+    #[cfg(windows)]
+    let saved_stderr_handle = redirect_stderr_to(&file).ok();
 
     Ok(TuiLogGuard {
         #[cfg(unix)]
         saved_stderr_fd,
+        #[cfg(windows)]
+        saved_stderr_handle,
         _file: file,
         log_path,
     })
@@ -244,6 +264,27 @@ fn redirect_stderr_to(file: &File) -> Result<libc::c_int> {
         }
         Ok(saved)
     }
+}
+
+#[cfg(windows)]
+fn redirect_stderr_to(file: &File) -> Result<windows::Win32::Foundation::HANDLE> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, SetStdHandle};
+    // SAFETY: GetStdHandle is always available; returns INVALID_HANDLE_VALUE
+    // on failure or null-like handles for console-less processes.
+    let saved =
+        unsafe { GetStdHandle(STD_ERROR_HANDLE) }.context("GetStdHandle(STD_ERROR_HANDLE)")?;
+    if saved.is_invalid() {
+        return Err(anyhow::anyhow!("GetStdHandle(STD_ERROR_HANDLE) failed"));
+    }
+    let target = file.as_raw_handle();
+    // SAFETY: SetStdHandle redirects stderr. We save the original handle
+    // so the guard can restore it on drop.
+    unsafe {
+        SetStdHandle(STD_ERROR_HANDLE, windows::Win32::Foundation::HANDLE(target))
+            .map_err(|e| anyhow::anyhow!("SetStdHandle(STD_ERROR_HANDLE) failed: {e}"))?;
+    }
+    Ok(saved)
 }
 
 #[cfg(test)]
